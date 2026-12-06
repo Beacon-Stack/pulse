@@ -18,7 +18,7 @@ export default function Dashboard() {
   const [params, setParams] = useSearchParams();
   const selected = params.get("service");
 
-  const { data: overview } = useDashboardOverview();
+  const { data: overview, dataUpdatedAt } = useDashboardOverview();
   const { data: services } = useServices();
   const { data: status } = useSystemStatus();
 
@@ -64,7 +64,7 @@ export default function Dashboard() {
           }}
         >
           {overview?.vpn && <VPNPanel vpn={overview.vpn} />}
-          {overview?.haul && <ThroughputPanel haul={overview.haul} />}
+          {overview?.haul && <ThroughputPanel haul={overview.haul} sampledAt={dataUpdatedAt} />}
         </div>
       )}
 

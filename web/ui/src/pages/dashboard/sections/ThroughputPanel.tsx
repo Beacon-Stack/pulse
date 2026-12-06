@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Users } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useState } from "react";
 import type { HaulSummary } from "@/api/dashboard";
 import { card } from "@/lib/styles";
 import { formatBytes } from "@/lib/utils";
@@ -7,6 +7,8 @@ import Sparkline from "@/components/charts/Sparkline";
 
 interface ThroughputPanelProps {
   haul: HaulSummary;
+  /** Timestamp of the poll that produced `haul`; changes on every poll. */
+  sampledAt: number;
 }
 
 const BUFFER_SIZE = 10;
@@ -16,15 +18,18 @@ const BUFFER_SIZE = 10;
  * 10 samples × 2s poll = 20s of recent history in the sparkline. Buffer
  * is component-state only — refreshing the page resets it.
  */
-export default function ThroughputPanel({ haul }: ThroughputPanelProps) {
-  const downBuf = useRef<number[]>([]);
-  const upBuf = useRef<number[]>([]);
+export default function ThroughputPanel({ haul, sampledAt }: ThroughputPanelProps) {
+  const [downBuf, setDownBuf] = useState<number[]>([]);
+  const [upBuf, setUpBuf] = useState<number[]>([]);
 
+  // One sample per poll, keyed on the poll timestamp. Keying on the speeds
+  // themselves skipped polls where neither changed (an idle Haul reports
+  // 0/0 forever), so the sparkline's time axis wasn't the 20s it claims.
   useEffect(() => {
-    downBuf.current = [...downBuf.current, haul.download_speed].slice(-BUFFER_SIZE);
-    upBuf.current = [...upBuf.current, haul.upload_speed].slice(-BUFFER_SIZE);
-    // refresh on every poll — refs mutate above and we just need a re-render.
-  }, [haul.download_speed, haul.upload_speed]);
+    setDownBuf((b) => [...b, haul.download_speed].slice(-BUFFER_SIZE));
+    setUpBuf((b) => [...b, haul.upload_speed].slice(-BUFFER_SIZE));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sampledAt]);
 
   return (
     <div style={{ ...card, padding: 16 }}>
@@ -56,14 +61,14 @@ export default function ThroughputPanel({ haul }: ThroughputPanelProps) {
           color="var(--color-success)"
           label="Down"
           rate={haul.download_speed}
-          buffer={downBuf.current}
+          buffer={downBuf}
         />
         <Direction
           icon={<ArrowUp size={14} />}
           color="var(--color-info)"
           label="Up"
           rate={haul.upload_speed}
-          buffer={upBuf.current}
+          buffer={upBuf}
         />
       </div>
 

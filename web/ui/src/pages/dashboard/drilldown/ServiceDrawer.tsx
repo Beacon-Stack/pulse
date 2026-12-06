@@ -137,13 +137,12 @@ function GaugesRow({
   const cpu = container?.cpu_percent ?? 0;
   const memUsed = container?.mem_usage_bytes ?? 0;
   const memLimit = container?.mem_limit_bytes ?? 0;
-  // Memory gauge scale: real cgroup limit when set, otherwise a 4 GiB
-  // reference so a typical service memory profile (50 MB – 2 GB) looks
-  // visually meaningful. Without this, the gauge pegs at ~0% on machines
-  // with no per-container memory limits, since Docker reports host RAM
-  // as the limit. Over-4 GB usage clamps the gauge at 100%.
+  // Memory gauge scale: the configured limit when set (backend sends 0
+  // when there is none), otherwise a 4 GiB reference so a typical service
+  // memory profile (50 MB – 2 GB) looks visually meaningful. Over-4 GB
+  // usage clamps the gauge at 100%.
   const MEM_GAUGE_REFERENCE = 4 * 1024 * 1024 * 1024; // 4 GiB
-  const limitIsReal = memLimit > 0 && memLimit < 8 * 1024 * 1024 * 1024;
+  const limitIsReal = memLimit > 0;
   const memScale = limitIsReal ? memLimit : MEM_GAUGE_REFERENCE;
   const memPct = container ? Math.min(100, (memUsed / memScale) * 100) : 0;
   const memSecondary = limitIsReal ? `of ${formatBytes(memLimit)}` : `of ${formatBytes(memScale)} ref`;
@@ -175,8 +174,12 @@ function GaugesRow({
               label={noContainer ? "—" : `${cpu.toFixed(1)}%`}
             />
           }
-          primary={runtime ? `${runtime.num_cpu} core${runtime.num_cpu === 1 ? "" : "s"}` : "—"}
-          secondary=""
+          // cpu_percent follows the docker convention: 100% is one full
+          // core, so a busy multi-threaded service can exceed 100% (the
+          // ring just stays full). Spell the scale out so the number isn't
+          // read as a share of all cores.
+          primary="100% = 1 core"
+          secondary={runtime ? `${runtime.num_cpu} available` : ""}
         />
         <GaugeBlock
           title="Memory"
@@ -202,7 +205,12 @@ function GaugesRow({
             />
           }
           primary={noContainer ? "—" : `${formatBytes(netCurrent)}/s`}
-          secondary={netPeakRef.current > 0 ? `peak ${formatBytes(netPeakRef.current)}/s` : ""}
+          secondary={[
+            netPeakRef.current > 0 ? `peak ${formatBytes(netPeakRef.current)}/s` : "",
+            container?.net_shared_with ? `shared with ${container.net_shared_with}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ")}
         />
       </div>
       {noContainer && (
