@@ -8,7 +8,14 @@ import { apiFetch } from "./client";
 export interface ContainerStats {
   cpu_percent: number;
   mem_usage_bytes: number;
+  /** 0 when the container has no memory limit configured. */
   mem_limit_bytes: number;
+  /**
+   * Set when the container joined another container's network namespace
+   * (e.g. Haul behind the VPN). The net_* numbers then cover everything in
+   * that namespace, not this container alone.
+   */
+  net_shared_with?: string;
   net_rx_bytes: number;
   net_tx_bytes: number;
   net_rx_rate_bps: number;

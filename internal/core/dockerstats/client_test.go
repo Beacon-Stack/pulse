@@ -103,12 +103,62 @@ func TestCPURateCache_FallsBackToPercpuLen(t *testing.T) {
 	}
 }
 
-func TestMemUsage_SubtractsCache(t *testing.T) {
-	s := &statsResponse{}
-	s.MemoryStats.Usage = 1_000_000
-	s.MemoryStats.Stats = map[string]uint64{"cache": 200_000}
-	if got := memUsage(s); got != 800_000 {
-		t.Errorf("memUsage = %d, want 800000", got)
+// memUsage must match the docker CLI: subtract inactive file cache, using
+// the stat name for whichever cgroup version the host runs. Regression:
+// subtracting v1's "cache" left cgroup v2 hosts reporting raw usage, so an
+// idle Haul showed 2.6 GB of page cache as "memory".
+func TestMemUsage_SubtractsInactiveFile(t *testing.T) {
+	cases := []struct {
+		name  string
+		stats map[string]uint64
+		want  uint64
+	}{
+		{"cgroup v2", map[string]uint64{"inactive_file": 200_000, "active_file": 50_000, "file": 250_000}, 800_000},
+		{"cgroup v1", map[string]uint64{"total_inactive_file": 300_000, "inactive_file": 1, "cache": 400_000}, 700_000},
+		{"no stats", nil, 1_000_000},
+		{"cache larger than usage", map[string]uint64{"inactive_file": 2_000_000}, 1_000_000},
+	}
+	for _, tc := range cases {
+		s := &statsResponse{}
+		s.MemoryStats.Usage = 1_000_000
+		s.MemoryStats.Stats = tc.stats
+		if got := memUsage(s); got != tc.want {
+			t.Errorf("%s: memUsage = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Two pollers (overview + drawer, or two tabs) can sample the same
+// container milliseconds apart. That must not produce a rate computed
+// over a near-zero window, nor reset the baseline for the next real poll.
+func TestCPURateCache_IgnoresSamplesInsideMinInterval(t *testing.T) {
+	c := newCPURateCache(30 * time.Second)
+	t0 := time.Now()
+	c.observe("a", t0, 100, 1000, 4, 4)
+	c.observe("a", t0.Add(2*time.Second), 200, 2000, 4, 4) // 40%
+	// 5ms later: a huge apparent burst over a tiny window.
+	if got := c.observe("a", t0.Add(2*time.Second+5*time.Millisecond), 210, 2001, 4, 4); got < 39.9 || got > 40.1 {
+		t.Errorf("sample inside min interval = %v, want previous value ~40", got)
+	}
+	// Next real poll is measured against the 2s baseline, not the 5ms one.
+	got := c.observe("a", t0.Add(4*time.Second), 300, 3000, 4, 4)
+	if got < 39.9 || got > 40.1 {
+		t.Errorf("after ignored sample = %v, want ~40", got)
+	}
+}
+
+func TestNetRateCache_IgnoresSamplesInsideMinInterval(t *testing.T) {
+	c := newNetRateCache(30 * time.Second)
+	t0 := time.Now()
+	c.observe("a", t0, 1000, 500)
+	c.observe("a", t0.Add(2*time.Second), 3000, 1500) // 1000, 500
+	rx, tx := c.observe("a", t0.Add(2*time.Second+5*time.Millisecond), 3500, 1500)
+	if rx != 1000 || tx != 500 {
+		t.Errorf("sample inside min interval = (%v, %v), want previous (1000, 500)", rx, tx)
+	}
+	rx, _ = c.observe("a", t0.Add(4*time.Second), 5000, 1500)
+	if rx != 1000 {
+		t.Errorf("after ignored sample rx = %v, want 1000", rx)
 	}
 }
 
@@ -220,7 +270,7 @@ func TestContainerStats_EndToEnd(t *testing.T) {
 		"memory_stats": map[string]any{
 			"usage": 1_000_000,
 			"limit": 4_000_000,
-			"stats": map[string]uint64{"cache": 200_000},
+			"stats": map[string]uint64{"inactive_file": 200_000},
 		},
 		"networks": map[string]any{
 			"eth0": map[string]any{"rx_bytes": 1000, "tx_bytes": 500},
@@ -234,15 +284,23 @@ func TestContainerStats_EndToEnd(t *testing.T) {
 		"pids_stats": map[string]any{"current": 12},
 	}
 	inspectResp := map[string]any{
+		"Name": "/haul",
 		"State": map[string]any{
 			"Health": map[string]any{"Status": "healthy"},
 		},
+		"HostConfig": map[string]any{
+			"Memory":      4_000_000,
+			"NetworkMode": "container:abc123",
+		},
 	}
+	ownerResp := map[string]any{"Name": "/vpn"}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/stats"):
 			_ = json.NewEncoder(w).Encode(statsResp)
+		case strings.HasSuffix(r.URL.Path, "/abc123/json"):
+			_ = json.NewEncoder(w).Encode(ownerResp)
 		case strings.HasSuffix(r.URL.Path, "/json"):
 			_ = json.NewEncoder(w).Encode(inspectResp)
 		default:
@@ -284,6 +342,23 @@ func TestContainerStats_EndToEnd(t *testing.T) {
 	}
 	if stats.MemLimitBytes != 4_000_000 {
 		t.Errorf("MemLimitBytes = %d", stats.MemLimitBytes)
+	}
+	if stats.NetSharedWith != "vpn" {
+		t.Errorf("NetSharedWith = %q, want vpn", stats.NetSharedWith)
+	}
+
+	// No limit configured: stats still reports host RAM as "limit", which
+	// must not be passed off as a real limit.
+	inspectResp["HostConfig"] = map[string]any{"Memory": 0, "NetworkMode": "bridge"}
+	unlimited, err := c.ContainerStats(context.Background(), "haul")
+	if err != nil {
+		t.Fatalf("ContainerStats unlimited: %v", err)
+	}
+	if unlimited.MemLimitBytes != 0 {
+		t.Errorf("MemLimitBytes with no configured limit = %d, want 0", unlimited.MemLimitBytes)
+	}
+	if unlimited.NetSharedWith != "" {
+		t.Errorf("NetSharedWith on own netns = %q, want empty", unlimited.NetSharedWith)
 	}
 	if stats.NetRxBytes != 1000 || stats.NetTxBytes != 500 {
 		t.Errorf("Net = (%d, %d)", stats.NetRxBytes, stats.NetTxBytes)

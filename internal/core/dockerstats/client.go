@@ -10,7 +10,7 @@
 // Disabled mode: if the socket path is empty, NewClient returns (nil, nil)
 // — every consumer must check for nil before calling. This is the
 // graceful-degradation path: if the operator hasn't opted in by mounting
-// /var/run/docker.sock and setting PULSE_DOCKER_SOCKET, Pulse still works,
+// /var/run/docker.sock and setting PULSE_DASHBOARD_DOCKER_SOCKET, Pulse still works,
 // container fields just render as null in the dashboard.
 //
 // Security: even a read-only docker socket grants effective root on the host.
@@ -36,10 +36,14 @@ var ErrDisabled = errors.New("dockerstats: disabled (no socket configured)")
 // Stats is the subset of Docker container stats Pulse cares about.
 // Cumulative counters are returned alongside derived per-second rates.
 type Stats struct {
-	Name            string  `json:"name"`
-	CPUPercent      float64 `json:"cpu_percent"`
-	MemUsageBytes   uint64  `json:"mem_usage_bytes"`
-	MemLimitBytes   uint64  `json:"mem_limit_bytes"`
+	Name          string  `json:"name"`
+	CPUPercent    float64 `json:"cpu_percent"`
+	MemUsageBytes uint64  `json:"mem_usage_bytes"`
+	MemLimitBytes uint64  `json:"mem_limit_bytes"` // 0 = no limit configured on the container
+	// NetSharedWith names the container whose network namespace this one
+	// joined (network_mode: container:X / service:X). When set, the Net*
+	// counters cover every container in that namespace, not just this one.
+	NetSharedWith   string  `json:"net_shared_with"`
 	NetRxBytes      uint64  `json:"net_rx_bytes"`
 	NetTxBytes      uint64  `json:"net_tx_bytes"`
 	NetRxRateBps    float64 `json:"net_rx_rate_bps"`
@@ -58,6 +62,7 @@ type Client struct {
 	overrides map[string]string // logical service name → container name
 	rateCache *netRateCache
 	cpuCache  *cpuRateCache
+	nameCache sync.Map // container ID → name, for resolving shared netns owners
 }
 
 // NewClient returns a Docker Engine API client backed by the given Unix socket.
@@ -116,9 +121,20 @@ func (c *Client) ContainerStats(ctx context.Context, containerName string) (*Sta
 		return nil, err
 	}
 
-	// Inspect endpoint — for health status. Optional; if it fails we
-	// just return empty health and continue.
-	health := c.fetchContainerHealth(ctx, containerName)
+	// Inspect endpoint — health status, configured memory limit and
+	// network mode. Optional; if it fails we return zero values and continue.
+	info := c.fetchContainerInfo(ctx, containerName)
+
+	// The stats endpoint reports host RAM (or an ancestor cgroup's limit)
+	// as "limit" when the container has none of its own, so it can't tell
+	// us whether a limit exists. Only trust it when inspect says one is set.
+	var memLimit uint64
+	if info.memLimit > 0 {
+		memLimit = statsRaw.MemoryStats.Limit
+		if memLimit == 0 {
+			memLimit = uint64(info.memLimit)
+		}
+	}
 
 	now := time.Now()
 	rxTotal, txTotal := sumNetIO(statsRaw)
@@ -140,7 +156,8 @@ func (c *Client) ContainerStats(ctx context.Context, containerName string) (*Sta
 		Name:            strings.TrimPrefix(statsRaw.Name, "/"),
 		CPUPercent:      cpu,
 		MemUsageBytes:   memUsage(statsRaw),
-		MemLimitBytes:   statsRaw.MemoryStats.Limit,
+		MemLimitBytes:   memLimit,
+		NetSharedWith:   info.netSharedWith,
 		NetRxBytes:      rxTotal,
 		NetTxBytes:      txTotal,
 		NetRxRateBps:    rxRate,
@@ -148,7 +165,7 @@ func (c *Client) ContainerStats(ctx context.Context, containerName string) (*Sta
 		BlockReadBytes:  blockIO(statsRaw, "read"),
 		BlockWriteBytes: blockIO(statsRaw, "write"),
 		PIDs:            statsRaw.PidsStats.Current,
-		HealthStatus:    health,
+		HealthStatus:    info.health,
 	}, nil
 }
 
@@ -220,34 +237,79 @@ func (c *Client) ContainerEnv(ctx context.Context, containerName string) (map[st
 	return out, nil
 }
 
-func (c *Client) fetchContainerHealth(ctx context.Context, name string) string {
+// containerInfo is the subset of `docker inspect` the dashboard needs.
+type containerInfo struct {
+	health        string // "" when the container has no healthcheck
+	memLimit      int64  // HostConfig.Memory; 0 = unlimited
+	netSharedWith string // owner of the shared network namespace, "" if own
+}
+
+type inspectResponse struct {
+	Name  string `json:"Name"`
+	State struct {
+		Health *struct {
+			Status string `json:"Status"`
+		} `json:"Health"`
+	} `json:"State"`
+	HostConfig struct {
+		Memory      int64  `json:"Memory"`
+		NetworkMode string `json:"NetworkMode"`
+	} `json:"HostConfig"`
+}
+
+func (c *Client) inspect(ctx context.Context, name string) (*inspectResponse, error) {
 	u := c.baseURL + "/containers/" + url.PathEscape(name) + "/json"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return ""
+		return nil, err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return ""
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return ""
+		return nil, fmt.Errorf("docker inspect %s: HTTP %d", name, resp.StatusCode)
 	}
-	var ir struct {
-		State struct {
-			Health *struct {
-				Status string `json:"Status"`
-			} `json:"Health"`
-		} `json:"State"`
-	}
+	var ir inspectResponse
 	if err := json.NewDecoder(resp.Body).Decode(&ir); err != nil {
-		return ""
+		return nil, err
 	}
-	if ir.State.Health == nil {
-		return ""
+	return &ir, nil
+}
+
+func (c *Client) fetchContainerInfo(ctx context.Context, name string) containerInfo {
+	ir, err := c.inspect(ctx, name)
+	if err != nil {
+		return containerInfo{}
 	}
-	return ir.State.Health.Status
+	out := containerInfo{memLimit: ir.HostConfig.Memory}
+	if ir.State.Health != nil {
+		out.health = ir.State.Health.Status
+	}
+	if owner, ok := strings.CutPrefix(ir.HostConfig.NetworkMode, "container:"); ok && owner != "" {
+		out.netSharedWith = c.containerDisplayName(ctx, owner)
+	}
+	return out
+}
+
+// containerDisplayName resolves a container ID (as found in NetworkMode)
+// to its name. Cached: an ID never changes name for our purposes. Falls
+// back to a short ID if the owner can't be inspected.
+func (c *Client) containerDisplayName(ctx context.Context, idOrName string) string {
+	if v, ok := c.nameCache.Load(idOrName); ok {
+		return v.(string)
+	}
+	ir, err := c.inspect(ctx, idOrName)
+	if err != nil || ir.Name == "" {
+		if len(idOrName) > 12 {
+			return idOrName[:12]
+		}
+		return idOrName
+	}
+	name := strings.TrimPrefix(ir.Name, "/")
+	c.nameCache.Store(idOrName, name)
+	return name
 }
 
 // statsResponse mirrors the docker /stats response shape (fields we use only).
@@ -308,7 +370,16 @@ type cpuSample struct {
 	totalUsage uint64
 	sysUsage   uint64
 	cpus       uint32
+	last       float64 // most recently computed percentage
 }
+
+// minSampleInterval is the shortest window a rate is computed over. The
+// overview poll, the drawer poll and any second browser tab all sample the
+// same container independently, so two observations can land milliseconds
+// apart; a delta over that window is mostly counter-granularity noise.
+// Observations closer than this to the stored baseline return the last
+// computed value and leave the baseline alone.
+const minSampleInterval = time.Second
 
 func newCPURateCache(ttl time.Duration) *cpuRateCache {
 	return &cpuRateCache{ttl: ttl, entries: make(map[string]cpuSample)}
@@ -322,43 +393,59 @@ func (c *cpuRateCache) observe(key string, now time.Time, total, sys uint64, onl
 	defer c.mu.Unlock()
 
 	prev, ok := c.entries[key]
-	c.entries[key] = cpuSample{at: now, totalUsage: total, sysUsage: sys, cpus: onlineCPUs}
+	reset := ok && (total < prev.totalUsage || sys < prev.sysUsage)
+	if ok && !reset && now.Sub(prev.at) < minSampleInterval {
+		return prev.last
+	}
+
+	var pct float64
+	if ok && !reset && now.Sub(prev.at) <= c.ttl {
+		// A reset (container restart) or expired baseline yields 0; the
+		// next sample will be valid.
+		cpuDelta := float64(total - prev.totalUsage)
+		sysDelta := float64(sys - prev.sysUsage)
+		if sysDelta > 0 {
+			cpus := float64(onlineCPUs)
+			if cpus == 0 {
+				cpus = float64(percpuLen)
+			}
+			if cpus == 0 {
+				cpus = 1
+			}
+			pct = (cpuDelta / sysDelta) * cpus * 100.0
+		}
+	}
+	c.entries[key] = cpuSample{at: now, totalUsage: total, sysUsage: sys, cpus: onlineCPUs, last: pct}
 
 	for k, e := range c.entries {
 		if now.Sub(e.at) > c.ttl {
 			delete(c.entries, k)
 		}
 	}
-
-	if !ok || now.Sub(prev.at) > c.ttl {
-		return 0
-	}
-	if total < prev.totalUsage || sys < prev.sysUsage {
-		// Counter reset (container restart); next sample will be valid.
-		return 0
-	}
-	cpuDelta := float64(total - prev.totalUsage)
-	sysDelta := float64(sys - prev.sysUsage)
-	if sysDelta <= 0 {
-		return 0
-	}
-	cpus := float64(onlineCPUs)
-	if cpus == 0 {
-		cpus = float64(percpuLen)
-	}
-	if cpus == 0 {
-		cpus = 1
-	}
-	return (cpuDelta / sysDelta) * cpus * 100.0
+	return pct
 }
 
-// memUsage subtracts cache from raw usage when stats provide it
-// (matches docker CLI behavior — the kernel page cache isn't really "used").
+// memUsage returns usage minus reclaimable page cache, the same way the
+// docker CLI does: the kernel charges file cache to the container that
+// touched it, but it is dropped on demand and isn't really "used".
+//
+// The stat to subtract depends on the cgroup version:
+//   - v2: "inactive_file"
+//   - v1: "total_inactive_file" (hierarchical)
+//
+// Older Pulse subtracted "cache", which doesn't exist on v2, so every
+// container reported raw usage including cache there.
 func memUsage(s *statsResponse) uint64 {
-	if cache, ok := s.MemoryStats.Stats["cache"]; ok && s.MemoryStats.Usage >= cache {
-		return s.MemoryStats.Usage - cache
+	usage := s.MemoryStats.Usage
+	for _, key := range []string{"total_inactive_file", "inactive_file"} {
+		if v, ok := s.MemoryStats.Stats[key]; ok {
+			if v < usage {
+				return usage - v
+			}
+			return usage
+		}
 	}
-	return s.MemoryStats.Usage
+	return usage
 }
 
 func sumNetIO(s *statsResponse) (rx, tx uint64) {
@@ -388,9 +475,11 @@ type netRateCache struct {
 }
 
 type netRateEntry struct {
-	at time.Time
-	rx uint64
-	tx uint64
+	at     time.Time
+	rx     uint64
+	tx     uint64
+	rxRate float64 // most recently computed rates
+	txRate float64
 }
 
 func newNetRateCache(ttl time.Duration) *netRateCache {
@@ -405,7 +494,21 @@ func (c *netRateCache) observe(key string, now time.Time, rx, tx uint64) (rxRate
 	defer c.mu.Unlock()
 
 	prev, ok := c.entries[key]
-	c.entries[key] = netRateEntry{at: now, rx: rx, tx: tx}
+	reset := ok && (rx < prev.rx || tx < prev.tx)
+	if ok && !reset && now.Sub(prev.at) < minSampleInterval {
+		return prev.rxRate, prev.txRate
+	}
+	if ok && now.Sub(prev.at) <= c.ttl {
+		if dt := now.Sub(prev.at).Seconds(); dt > 0 {
+			if rx >= prev.rx {
+				rxRate = float64(rx-prev.rx) / dt
+			}
+			if tx >= prev.tx {
+				txRate = float64(tx-prev.tx) / dt
+			}
+		}
+	}
+	c.entries[key] = netRateEntry{at: now, rx: rx, tx: tx, rxRate: rxRate, txRate: txRate}
 
 	// Evict stale neighbors so the map doesn't grow unboundedly when
 	// containers come and go.
@@ -415,18 +518,5 @@ func (c *netRateCache) observe(key string, now time.Time, rx, tx uint64) (rxRate
 		}
 	}
 
-	if !ok || now.Sub(prev.at) > c.ttl {
-		return 0, 0
-	}
-	dt := now.Sub(prev.at).Seconds()
-	if dt <= 0 {
-		return 0, 0
-	}
-	if rx >= prev.rx {
-		rxRate = float64(rx-prev.rx) / dt
-	}
-	if tx >= prev.tx {
-		txRate = float64(tx-prev.tx) / dt
-	}
 	return rxRate, txRate
 }

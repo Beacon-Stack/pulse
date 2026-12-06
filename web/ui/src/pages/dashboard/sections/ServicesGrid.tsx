@@ -10,12 +10,12 @@ interface ServicesGridProps {
   services: ServiceSummary[];
 }
 
-// Memory gauge reference. When no real cgroup limit is set on the
-// container (host RAM is reported as the limit), %-of-host is misleading
-// — every service pegs near 0%. Scale to this fixed reference instead so
+// Memory gauge reference. When the container has no memory limit the
+// backend sends mem_limit_bytes = 0, and %-of-host would be misleading —
+// every service pegs near 0%. Scale to this fixed reference instead so
 // 50 MB ≈ 1% and 4 GB ≈ 100%; over-4GB services peg at 100% with the
-// real number visible in the label. If a real cgroup limit exists, that
-// wins and we use %-of-actual-limit.
+// real number visible in the label. If a limit is configured, that wins
+// and we use %-of-actual-limit.
 const MEM_GAUGE_REFERENCE_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
 
 /**
@@ -96,11 +96,10 @@ function ServiceCard({
   const memUsed = c?.mem_usage_bytes ?? 0;
   const memLimit = c?.mem_limit_bytes ?? 0;
 
-  // Memory gauge scaling: prefer real cgroup limit when present, fall
-  // back to MEM_GAUGE_REFERENCE_BYTES (4 GiB) so the gauge is visually
-  // useful at typical service memory profiles.
-  const memScale =
-    memLimit > 0 && memLimit < 8 * 1024 * 1024 * 1024 ? memLimit : MEM_GAUGE_REFERENCE_BYTES;
+  // Memory gauge scaling: the configured limit when there is one, else
+  // MEM_GAUGE_REFERENCE_BYTES (4 GiB) so the gauge is visually useful at
+  // typical service memory profiles.
+  const memScale = memLimit > 0 ? memLimit : MEM_GAUGE_REFERENCE_BYTES;
   const memPct = c ? Math.min(100, (memUsed / memScale) * 100) : 0;
 
   // Network gauge — peak-relative on this card.
@@ -186,7 +185,10 @@ function ServiceCard({
           line=""
         />
         <CardGauge
-          title="NETWORK"
+          // A container inside another's network namespace reports that
+          // whole namespace's traffic — say so rather than imply it's all
+          // this service's.
+          title={c?.net_shared_with ? `NET · VIA ${c.net_shared_with.toUpperCase()}` : "NETWORK"}
           gauge={
             <Gauge
               value={netPct}

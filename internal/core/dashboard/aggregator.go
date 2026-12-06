@@ -112,7 +112,8 @@ type ServiceSummary struct {
 type ContainerStats struct {
 	CPUPercent      float64 `json:"cpu_percent"`
 	MemUsageBytes   uint64  `json:"mem_usage_bytes"`
-	MemLimitBytes   uint64  `json:"mem_limit_bytes"`
+	MemLimitBytes   uint64  `json:"mem_limit_bytes"` // 0 = no limit configured
+	NetSharedWith   string  `json:"net_shared_with"` // non-empty: net counters cover that container's whole namespace
 	NetRxBytes      uint64  `json:"net_rx_bytes"`
 	NetTxBytes      uint64  `json:"net_tx_bytes"`
 	NetRxRateBps    float64 `json:"net_rx_rate_bps"`
@@ -436,6 +437,7 @@ func (a *Aggregator) containerStatsFor(ctx context.Context, serviceName string) 
 		CPUPercent:      s.CPUPercent,
 		MemUsageBytes:   s.MemUsageBytes,
 		MemLimitBytes:   s.MemLimitBytes,
+		NetSharedWith:   s.NetSharedWith,
 		NetRxBytes:      s.NetRxBytes,
 		NetTxBytes:      s.NetTxBytes,
 		NetRxRateBps:    s.NetRxRateBps,
