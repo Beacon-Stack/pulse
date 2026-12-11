@@ -14,10 +14,15 @@ import (
 // Request / Response types
 
 type serviceBody struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	Type         string   `json:"type"`
-	APIURL       string   `json:"api_url"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	APIURL string `json:"api_url"`
+	// APIAddr is api_url with the host name replaced by its IP address,
+	// for a caller that cannot look the name up (an app sharing a VPN
+	// container's network). Empty when api_url already holds an address
+	// or the name does not resolve.
+	APIAddr      string   `json:"api_addr,omitempty" doc:"api_url with the host replaced by its IP address, as Pulse resolves it"`
 	HealthURL    string   `json:"health_url"`
 	Version      string   `json:"version"`
 	Status       string   `json:"status"`
@@ -56,6 +61,9 @@ type discoverInput struct {
 	Capability string `query:"capability"`
 }
 
+// serviceAddrs resolves the host names in service URLs; see addrResolver.
+var serviceAddrs = newAddrResolver()
+
 // toServiceBody builds the API answer for a service. Its API key is
 // included only for callers using Pulse's own key (the apps, which need
 // each other's keys); a browser never gets it.
@@ -80,6 +88,7 @@ func toServiceBody(ctx context.Context, s registry.ServiceInfo) serviceBody {
 	if auth.ViaAPIKey(ctx) {
 		body.APIKey = s.ApiKey
 	}
+	body.APIAddr = serviceAddrs.addrURL(ctx, s.ApiUrl)
 	return body
 }
 
