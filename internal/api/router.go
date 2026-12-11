@@ -84,7 +84,7 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	r.Use(chimiddleware.RequestID)
 	r.Use(middleware.SecurityHeaders)
 	r.Use(middleware.MaxRequestBodySize(1 << 20)) // 1 MiB
-	r.Use(middleware.RequestLogger(cfg.Logger))
+	r.Use(log.RequestLogger(cfg.Logger, log.RequestOptions{}))
 	r.Use(middleware.Recovery(cfg.Logger))
 
 	// Who may use the app (pkg/auth): by default the local network without
