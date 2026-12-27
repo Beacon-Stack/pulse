@@ -37,7 +37,9 @@ web/ui/               React + TypeScript + Vite; built into web/static/
 ## `pkg/` is a public API
 
 Pilot, Prism and Haul import `pkg/sdk`, `pkg/notify`, `pkg/healthcheck`
-and `pkg/log` at a pinned commit of this module.
+and `pkg/log` at a pinned commit of this module. Pilot and Prism also
+import `pkg/tmdbsuggest`, the Discover search's people, keyword and studio
+lookups, which Pulse itself does not use.
 
 - A function in `pkg/` that nothing in Pulse calls is not dead: check the
   other three repos before removing or changing it. The dead-code check
