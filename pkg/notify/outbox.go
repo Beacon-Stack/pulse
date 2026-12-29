@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // Hub is Pulse as seen by an app: something that broadcasts on its behalf.
@@ -55,6 +57,9 @@ type Outbox struct {
 	HoldFor time.Duration
 	// RetryEvery is how often held events are retried.
 	RetryEvery time.Duration
+
+	// sent counts events by how they ended; nil until Instrument.
+	sent *prometheus.CounterVec
 
 	mu      sync.Mutex
 	held    []heldEvent
@@ -124,15 +129,46 @@ func (o *Outbox) Publish(e Event) {
 	go o.publish(e)
 }
 
+// Instrument exposes what the outbox does as metrics, the same in every
+// app: beacon_notifications_total counts sends by route (via="pulse" or
+// "app") and outcome ("sent", "failed", or "dropped" for an event Pulse
+// never took and the app had no channel for), and
+// beacon_notifications_held is how many are waiting for Pulse. Call it
+// once, before Run. reg is the app's metrics.Registry.Registerer().
+func (o *Outbox) Instrument(reg prometheus.Registerer) {
+	o.sent = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "beacon_notifications_total",
+		Help: "Notifications by route (pulse, or the app's own channels) and outcome (sent, failed, dropped). A send through the app's own channels counts once per channel.",
+	}, []string{"via", "outcome"})
+	for _, via := range []string{"pulse", "app"} {
+		for _, outcome := range []string{"sent", "failed"} {
+			o.sent.WithLabelValues(via, outcome)
+		}
+	}
+	o.sent.WithLabelValues("pulse", "dropped")
+	reg.MustRegister(o.sent, prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "beacon_notifications_held",
+		Help: "Notifications waiting for Pulse to answer.",
+	}, func() float64 { return float64(o.Held()) }))
+}
+
+func (o *Outbox) count(via, outcome string) {
+	if o.sent != nil {
+		o.sent.WithLabelValues(via, outcome).Inc()
+	}
+}
+
 func (o *Outbox) publish(e Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*SendTimeout)
 	defer cancel()
 	if o.Route(ctx).ViaPulse {
 		if h := o.hub(); h != nil {
 			if err := h.Notify(ctx, e); err == nil {
+				o.count("pulse", "sent")
 				o.remember(Sent{Time: e.Time, App: e.App, Type: e.Type, Title: e.Title, Level: e.Level, Via: "Pulse"})
 				return
 			}
+			o.count("pulse", "failed")
 		}
 		o.hold(e)
 		return
@@ -152,10 +188,14 @@ func (o *Outbox) sendLocal(ctx context.Context, e Event, note string) Sent {
 	s := Sent{Time: e.Time, App: e.App, Type: e.Type, Title: e.Title, Level: e.Level, Via: "this app", Error: note}
 	if err != nil {
 		s.Error = "couldn't read channels: " + err.Error()
+		o.count("app", "failed")
 	} else {
 		s.Results = Send(ctx, chans, e)
 		for _, r := range s.Results {
-			if !r.OK() {
+			if r.OK() {
+				o.count("app", "sent")
+			} else {
+				o.count("app", "failed")
 				o.logger().Warn("notify: send failed", "channel", r.ChannelName, "title", e.Title, "error", r.Error)
 			}
 		}
@@ -215,9 +255,11 @@ func (o *Outbox) retry(ctx context.Context) {
 			err := h.Notify(sctx, he.e)
 			cancel()
 			if err == nil {
+				o.count("pulse", "sent")
 				o.resolve(he.e, Sent{Via: "Pulse"})
 				continue
 			}
+			o.count("pulse", "failed")
 		}
 		if time.Since(he.since) < holdFor && h != nil {
 			still = append(still, he)
@@ -230,6 +272,7 @@ func (o *Outbox) retry(ctx context.Context) {
 			o.dropRecent(s) // resolve updated the pending entry; avoid a duplicate
 		} else {
 			o.logger().Warn("notify: Pulse unreachable and no channels of its own; dropping", "title", he.e.Title)
+			o.count("pulse", "dropped")
 			o.resolve(he.e, Sent{Via: "Pulse", Error: "Pulse didn't answer, and this app has no channels of its own"})
 		}
 	}

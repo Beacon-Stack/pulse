@@ -4,8 +4,11 @@ import (
 	"context"
 	"log/slog"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	db "github.com/beacon-stack/pulse/internal/db/generated"
 )
@@ -141,8 +144,56 @@ type Stats struct {
 	logger *slog.Logger
 	now    func() time.Time
 
+	// Set by Instrument; nil leaves searches uncounted.
+	searches   *prometheus.CounterVec
+	took       *prometheus.HistogramVec
+	results    *prometheus.CounterVec
+	challenges *prometheus.CounterVec
+
 	mu     sync.Mutex
 	groups map[string]*overlapGroup
+}
+
+// Instrument counts every search of an indexer site as a metric, as it
+// happens. The table RecordSearch writes is pruned after 30 days, so it
+// cannot serve as a counter. Indexers are labelled by id; the
+// pulse_indexer_info metric gives each id its name. Call it once at
+// startup.
+func (s *Stats) Instrument(reg prometheus.Registerer) {
+	s.searches = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "pulse_indexer_searches_total",
+		Help: "Searches of an indexer site, by outcome: ok, or the kind of failure (timeout, unreachable, http_error, cloudflare_no_solver, cloudflare_solve_failed, ip_banned, other).",
+	}, []string{"indexer_id", "outcome"})
+	s.took = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "pulse_indexer_search_duration_seconds",
+		Help:    "How long a search of an indexer site took.",
+		Buckets: []float64{0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120},
+	}, []string{"indexer_id"})
+	s.results = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "pulse_indexer_search_results_total",
+		Help: "Releases an indexer site returned.",
+	}, []string{"indexer_id"})
+	s.challenges = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "pulse_indexer_challenges_total",
+		Help: "Searches that met an anti-bot challenge, by whether it was solved.",
+	}, []string{"indexer_id", "solved"})
+	reg.MustRegister(s.searches, s.took, s.results, s.challenges)
+}
+
+func (s *Stats) count(ev SearchEvent) {
+	if s.searches == nil {
+		return
+	}
+	outcome := ev.ErrorKind
+	if outcome == "" {
+		outcome = "ok"
+	}
+	s.searches.WithLabelValues(ev.IndexerID, outcome).Inc()
+	s.took.WithLabelValues(ev.IndexerID).Observe(ev.Duration.Seconds())
+	s.results.WithLabelValues(ev.IndexerID).Add(float64(len(ev.Seeders)))
+	if ev.Challenged {
+		s.challenges.WithLabelValues(ev.IndexerID, strconv.FormatBool(ev.Solved)).Inc()
+	}
 }
 
 // NewStats returns a recorder backed by q.
@@ -152,6 +203,7 @@ func NewStats(q db.Querier, logger *slog.Logger) *Stats {
 
 // RecordSearch stores one scrape's outcome.
 func (s *Stats) RecordSearch(ctx context.Context, ev SearchEvent) {
+	s.count(ev)
 	withSeeders := 0
 	for _, n := range ev.Seeders {
 		if n > 0 {
