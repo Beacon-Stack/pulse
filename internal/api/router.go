@@ -39,6 +39,7 @@ import (
 	db "github.com/beacon-stack/pulse/internal/db/generated"
 	"github.com/beacon-stack/pulse/internal/scraper"
 	"github.com/beacon-stack/pulse/pkg/log"
+	"github.com/beacon-stack/pulse/pkg/metrics"
 	"github.com/beacon-stack/pulse/web"
 )
 
@@ -75,6 +76,8 @@ type RouterConfig struct {
 	// apps send it. Nil leaves the notifications API out.
 	NotifyStore  *notify.Store
 	NotifyOutbox *notify.Outbox
+	// Metrics is what GET /metrics serves. Nil leaves the route out.
+	Metrics *metrics.Registry
 }
 
 // NewRouter builds and returns the application HTTP handler.
@@ -85,6 +88,8 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	r.Use(middleware.SecurityHeaders)
 	r.Use(middleware.MaxRequestBodySize(1 << 20)) // 1 MiB
 	r.Use(log.RequestLogger(cfg.Logger, log.RequestOptions{}))
+	// Outside Recovery, so the 500 a panic becomes is counted.
+	r.Use(cfg.Metrics.Middleware)
 	r.Use(middleware.Recovery(cfg.Logger))
 
 	// Who may use the app (pkg/auth): by default the local network without
@@ -100,6 +105,14 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	// Everything registered on protected goes through the gate. It is
 	// attached per route, not by path prefix, so nothing routes around it.
 	protected := r.With(gate.Middleware)
+
+	// Metrics for Prometheus. Behind the gate like everything else: the
+	// figures name the apps and indexers in use. A scraper on the local
+	// network gets in as any local caller does; one elsewhere sends the
+	// API key (X-Api-Key, or ?apikey=).
+	if cfg.Metrics != nil {
+		protected.Method(http.MethodGet, "/metrics", cfg.Metrics.Handler())
+	}
 
 	// WebSocket. On chi directly so the upgrade bypasses huma.
 	if cfg.WSHub != nil {

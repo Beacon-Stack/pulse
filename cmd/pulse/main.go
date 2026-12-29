@@ -19,10 +19,12 @@ import (
 
 	"github.com/beacon-stack/pulse/pkg/auth"
 	"github.com/beacon-stack/pulse/pkg/healthcheck"
+	"github.com/beacon-stack/pulse/pkg/metrics"
 	"github.com/beacon-stack/pulse/pkg/notify"
 
 	"github.com/beacon-stack/pulse/internal/api"
 	"github.com/beacon-stack/pulse/internal/api/ws"
+	"github.com/beacon-stack/pulse/internal/appmetrics"
 	"github.com/beacon-stack/pulse/internal/config"
 	cfgstore "github.com/beacon-stack/pulse/internal/core/config"
 	"github.com/beacon-stack/pulse/internal/core/dashboard"
@@ -41,6 +43,7 @@ import (
 	"github.com/beacon-stack/pulse/internal/events"
 	"github.com/beacon-stack/pulse/internal/scraper"
 	"github.com/beacon-stack/pulse/internal/sitenet"
+	"github.com/beacon-stack/pulse/internal/version"
 	"github.com/beacon-stack/pulse/pkg/log"
 	"github.com/beacon-stack/pulse/pkg/log/plugins/file"
 	"github.com/beacon-stack/pulse/pkg/log/plugins/loki"
@@ -70,6 +73,10 @@ func main() {
 		Level:   cfg.Log.Level,
 		Format:  cfg.Log.Format,
 	})
+	// What /metrics serves. The logger is wrapped first, so every line
+	// written from here on is counted by level.
+	appMetrics := metrics.New(metrics.Options{App: "pulse", Version: version.Version, BuildTime: version.BuildTime})
+	logger = appMetrics.WrapLogger(logger)
 	slog.SetDefault(logger)
 	defer logSystem.Close(context.Background())
 
@@ -143,6 +150,7 @@ func main() {
 		os.Exit(1)
 	}
 	notifyOutbox := &notify.Outbox{App: "Pulse", Store: notifyStore, Log: logger}
+	notifyOutbox.Instrument(appMetrics.Registerer())
 	// Announce indexers that start failing (and recover), on Pulse's own
 	// channels.
 	go (&notify.HealthWatcher{Outbox: notifyOutbox, Check: func(ctx context.Context) []notify.Problem {
@@ -410,7 +418,21 @@ func main() {
 		logger.Info("no login: the local network gets in, other addresses are refused")
 	}
 
+	indexerMgr.Stats().Instrument(appMetrics.Registerer())
+	appMetrics.DB(database.SQL, "main")
+	metricsDeps := appmetrics.Deps{
+		DB:             database.SQL,
+		WSClients:      wsHub.Clients,
+		SolverBusy:     scraperEngine.SolverBusy,
+		SitesInTrouble: func() int { return len(scraperEngine.ChallengeTroubles()) },
+	}
+	if cfg.Dashboard.GluetunURL != "" {
+		metricsDeps.VPN = gluetunClient
+	}
+	appmetrics.Register(appMetrics, metricsDeps)
+
 	router := api.NewRouter(api.RouterConfig{
+		Metrics:               appMetrics,
 		Auth:                  cfg.Auth.APIKey,
 		Gate:                  gate,
 		Logger:                logger,

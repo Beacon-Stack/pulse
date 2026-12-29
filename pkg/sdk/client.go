@@ -30,7 +30,10 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/beacon-stack/pulse/pkg/notify"
 )
@@ -84,6 +87,61 @@ type Client struct {
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+
+	// beats is set by Instrument; the heartbeat loop reads it.
+	beats atomic.Pointer[heartbeatMetrics]
+}
+
+type heartbeatMetrics struct {
+	total *prometheus.CounterVec
+	// last is when Pulse last took a heartbeat, in Unix seconds.
+	last atomic.Int64
+	// ok is 1 while the latest heartbeat was taken.
+	ok atomic.Int32
+}
+
+// Instrument exposes the connection to Pulse as metrics, the same in
+// every app: beacon_pulse_connected (1 while the latest heartbeat was
+// taken), beacon_pulse_last_heartbeat_timestamp_seconds, and
+// beacon_pulse_heartbeats_total by outcome. Call it once, right after
+// the client is made; registering counts as the first heartbeat. reg is
+// the app's metrics.Registry.Registerer().
+func (c *Client) Instrument(reg prometheus.Registerer) {
+	m := &heartbeatMetrics{total: prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "beacon_pulse_heartbeats_total",
+		Help: "Heartbeats sent to Pulse, by outcome (ok, failed).",
+	}, []string{"outcome"})}
+	m.total.WithLabelValues("ok")
+	m.total.WithLabelValues("failed")
+	m.ok.Store(1)
+	m.last.Store(time.Now().Unix())
+	reg.MustRegister(m.total,
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "beacon_pulse_connected",
+			Help: "1 while Pulse took the app's latest heartbeat, 0 after one failed.",
+		}, func() float64 { return float64(m.ok.Load()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "beacon_pulse_last_heartbeat_timestamp_seconds",
+			Help: "When Pulse last took a heartbeat from the app, in Unix time.",
+		}, func() float64 { return float64(m.last.Load()) }),
+	)
+	c.beats.Store(m)
+}
+
+// beat records how a heartbeat went.
+func (c *Client) beat(err error) {
+	m := c.beats.Load()
+	if m == nil {
+		return
+	}
+	if err != nil {
+		m.total.WithLabelValues("failed").Inc()
+		m.ok.Store(0)
+		return
+	}
+	m.total.WithLabelValues("ok").Inc()
+	m.ok.Store(1)
+	m.last.Store(time.Now().Unix())
 }
 
 // New creates a new SDK client, registers the service with Pulse,
@@ -432,7 +490,12 @@ func (c *Client) heartbeatLoop(ctx context.Context) {
 }
 
 func (c *Client) sendHeartbeat(ctx context.Context) error {
-	return c.doRequest(ctx, "PUT", fmt.Sprintf("/api/v1/services/%s/heartbeat", c.serviceID), nil, nil)
+	err := c.doRequest(ctx, "PUT", fmt.Sprintf("/api/v1/services/%s/heartbeat", c.serviceID), nil, nil)
+	if ctx.Err() == nil {
+		// A heartbeat cut short by shutdown says nothing about Pulse.
+		c.beat(err)
+	}
+	return err
 }
 
 func (c *Client) doRequest(ctx context.Context, method, path string, body any, result any) error {
