@@ -23,6 +23,11 @@ type RequestOptions struct {
 	// Slow is how long a successful request may take before it is logged
 	// at INFO rather than DEBUG. Zero means one second.
 	Slow time.Duration
+
+	// Changes logs a successful request that changes something (POST,
+	// PUT, PATCH, DELETE) at INFO rather than DEBUG, so that the log
+	// says what was done to the app and when.
+	Changes bool
 }
 
 // RequestLogger returns middleware that logs one line per HTTP request,
@@ -32,7 +37,12 @@ type RequestOptions struct {
 //   - ERROR: the answer was 5xx, or the handler panicked
 //   - WARN:  the answer was 4xx
 //   - INFO:  the request succeeded but took longer than opts.Slow
+//   - INFO:  with opts.Changes, the request changed something
 //   - DEBUG: every other request
+//
+// The request's id is also put on the request's context (see With), so
+// every line logged with that context while serving it carries
+// request_id.
 //
 // The message carries the facts ("GET /api/v1/libraries 200 in 12ms"),
 // because a viewer shows the message first; the same values are in the
@@ -83,6 +93,8 @@ func RequestLogger(logger *slog.Logger, opts RequestOptions) func(http.Handler) 
 					level = slog.LevelWarn
 				case took >= slow && !keptOpen(status, ww.Header()):
 					level = slog.LevelInfo
+				case opts.Changes && changes(r.Method):
+					level = slog.LevelInfo
 				}
 
 				ctx := r.Context()
@@ -107,9 +119,21 @@ func RequestLogger(logger *slog.Logger, opts RequestOptions) func(http.Handler) 
 				}
 			}()
 
+			if id := chimiddleware.GetReqID(r.Context()); id != "" {
+				r = r.WithContext(With(r.Context(), "request_id", id))
+			}
 			next.ServeHTTP(ww, r)
 		})
 	}
+}
+
+// changes reports whether a method is one that changes something.
+func changes(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
 }
 
 // keptOpen reports whether an answer is one that stays open for as long
