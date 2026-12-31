@@ -109,7 +109,8 @@ func New(cfg Config) (*slog.Logger, *System) {
 	stdout := newStdoutHandler(cfg.Output, cfg.Format, level)
 	tee := newTeeHandlerWithLevel(buf, level, stdout)
 
-	logger := slog.New(tee).With(slog.String("service", cfg.Service))
+	// Fields carried by a context (see With) are added on the way in.
+	logger := slog.New(contextHandler{next: tee}).With(slog.String("service", cfg.Service))
 
 	return logger, &System{
 		Service: cfg.Service,
